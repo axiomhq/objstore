@@ -24,6 +24,7 @@ func Conformance(t *testing.T, s *objstore.Store) {
 	// would answer a cancelled call before the backend ever saw it.
 	var raw objstore.Backend
 	s.WithBackend(func(b objstore.Backend) objstore.Backend { raw = b; return b })
+	_, hasListMeta := raw.(objstore.ListMetaBackend)
 	t.Run("ConditionalRead", func(t *testing.T) {
 		key := "conditional-read/obj"
 		if err := s.Put(ctx, key, []byte("first")); err != nil {
@@ -210,6 +211,15 @@ func Conformance(t *testing.T, s *objstore.Store) {
 				return nil, err
 			},
 		}
+		if hasListMeta {
+			reads["ListMetaPage"] = func() ([]byte, error) {
+				items, _, err := s.ListMetaPage(cancelled, "cancelled/", "", 10)
+				if items != nil {
+					return []byte(items[0].Key), err
+				}
+				return nil, err
+			}
+		}
 		for name, read := range reads {
 			if data, err := read(); !errors.Is(err, context.Canceled) || data != nil {
 				t.Errorf("%s under a cancelled ctx: %q %v, want no data and context.Canceled", name, data, err)
@@ -355,6 +365,9 @@ func Conformance(t *testing.T, s *objstore.Store) {
 			if _, _, err := s.ListPage(ctx, "page/", "", limit); err == nil {
 				t.Fatalf("ListPage accepted limit %d", limit)
 			}
+			if _, _, err := s.ListMetaPage(ctx, "page/", "", limit); err == nil {
+				t.Fatalf("ListMetaPage accepted limit %d", limit)
+			}
 			if _, _, err := s.ListPrefixesPage(ctx, "page/", "", limit); err == nil {
 				t.Fatalf("ListPrefixesPage accepted limit %d", limit)
 			}
@@ -390,11 +403,79 @@ func Conformance(t *testing.T, s *objstore.Store) {
 		if err != nil || strings.Join(keys, ",") != strings.Join(want, ",") {
 			t.Fatalf("List of %d keys: %d keys, err %v; first wrong at %d", many, len(keys), err, firstDiff(keys, want))
 		}
+		if hasListMeta {
+			metas, err := s.ListMeta(ctx, "many/")
+			if err != nil || len(metas) != many {
+				t.Fatalf("ListMeta of %d keys: %d items, err %v", many, len(metas), err)
+			}
+			for i, m := range metas {
+				if m.Key != want[i] || m.Size != 1 || m.ModTime.IsZero() {
+					t.Fatalf("ListMeta[%d] = %+v, want key %q size 1 non-zero ModTime", i, m, want[i])
+				}
+			}
+		}
 		prefixes, err := s.ListPrefixes(ctx, "many/")
 		if err != nil || strings.Join(prefixes, ",") != strings.Join(wantPrefixes, ",") {
 			t.Fatalf("ListPrefixes of %d prefixes: %d prefixes, err %v; first wrong at %d", many, len(prefixes), err, firstDiff(prefixes, wantPrefixes))
 		}
 	})
+	if hasListMeta {
+		t.Run("ListMeta", func(t *testing.T) {
+			before := time.Now()
+			want := []struct {
+				key  string
+				body string
+			}{
+				{"meta/0", ""},
+				{"meta/a/1", "hello"},
+				{"meta/b/2", "seventeen-bytes!!"},
+			}
+			for _, w := range want {
+				if err := s.Put(ctx, w.key, []byte(w.body)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after := time.Now()
+			checkItems := func(t *testing.T, got []objstore.ObjectMeta) {
+				t.Helper()
+				if len(got) != len(want) {
+					t.Fatalf("got %d items %+v, want %d", len(got), got, len(want))
+				}
+				for i, w := range want {
+					m := got[i]
+					if m.Key != w.key || m.Size != int64(len(w.body)) {
+						t.Fatalf("item %d = %+v, want key %q size %d", i, m, w.key, len(w.body))
+					}
+					if m.ModTime.IsZero() || m.ModTime.Before(before.Add(-2*time.Minute)) || m.ModTime.After(after.Add(2*time.Minute)) {
+						t.Fatalf("item %d (%s) ModTime = %v, want within 2m of [%v, %v]", i, m.Key, m.ModTime, before, after)
+					}
+				}
+			}
+			all, err := s.ListMeta(ctx, "meta/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkItems(t, all)
+			t.Run("LexicalCursor", func(t *testing.T) {
+				var paged []objstore.ObjectMeta
+				for cur := ""; ; {
+					page, next, err := s.ListMetaPage(ctx, "meta/", cur, 2)
+					if err != nil || len(page) > 2 {
+						t.Fatalf("ListMetaPage: page=%+v next=%q err=%v", page, next, err)
+					}
+					paged = append(paged, page...)
+					if next == "" {
+						break
+					}
+					if next <= cur {
+						t.Fatalf("ListMetaPage cursor did not advance: %q after %q", next, cur)
+					}
+					cur = next
+				}
+				checkItems(t, paged)
+			})
+		})
+	}
 	// Every error leaving a backend names the operation and the key. A bare
 	// SDK/syscall error names neither, so a failure surfaced three layers up
 	// — mid-compaction, mid-replay, inside a query's fan-out — said only
@@ -581,7 +662,11 @@ func Conformance(t *testing.T, s *objstore.Store) {
 				t.Error(err)
 			}
 		}()
-		for _, op := range []string{"Get", "GetWithETag", "GetIfChanged", "GetRange", "ListPage", "ListPrefixesPage", "Put", "PutIfAbsent", "PutIfMatch", "Delete", "DeleteMany"} {
+		missingOps := []string{"Get", "GetWithETag", "GetIfChanged", "GetRange", "ListPage", "ListPrefixesPage", "Put", "PutIfAbsent", "PutIfMatch", "Delete", "DeleteMany"}
+		if hasListMeta {
+			missingOps = append(missingOps, "ListMetaPage")
+		}
+		for _, op := range missingOps {
 			t.Run(op, func(t *testing.T) {
 				var err error
 				switch op {
@@ -595,6 +680,8 @@ func Conformance(t *testing.T, s *objstore.Store) {
 					_, err = raw.GetRange(ctx, "missing/obj", 0, 1)
 				case "ListPage":
 					_, _, err = raw.ListPage(ctx, "missing/", "", 10)
+				case "ListMetaPage":
+					_, _, err = s.ListMetaPage(ctx, "missing/", "", 10)
 				case "ListPrefixesPage":
 					_, _, err = raw.ListPrefixesPage(ctx, "missing/", "", 10)
 				case "Put":

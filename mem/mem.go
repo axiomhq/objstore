@@ -6,6 +6,7 @@ package mem
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,19 +14,30 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/axiomhq/objstore"
+)
+
+type object struct {
+	data    []byte
+	modTime time.Time
+}
+
+var (
+	_ objstore.Backend         = (*Backend)(nil)
+	_ objstore.ListMetaBackend = (*Backend)(nil)
 )
 
 // Backend is one in-memory bucket. Its zero value is a missing bucket;
 // New returns one that exists.
 type Backend struct {
 	mu      sync.RWMutex
-	objects map[string][]byte // nil: the bucket does not exist
+	objects map[string]object // nil: the bucket does not exist
 }
 
 // New returns an existing, empty bucket.
-func New() *Backend { return &Backend{objects: make(map[string][]byte)} }
+func New() *Backend { return &Backend{objects: make(map[string]object)} }
 
 // Open returns a Store on a new, empty in-memory bucket.
 func Open(cfg objstore.Config) *objstore.Store { return objstore.Open(New(), cfg) }
@@ -75,7 +87,7 @@ func (m *Backend) Put(ctx context.Context, key string, data []byte) error {
 		if err := validKey(key); err != nil {
 			return err
 		}
-		m.objects[key] = bytes.Clone(data)
+		m.objects[key] = object{data: bytes.Clone(data), modTime: time.Now()}
 		return nil
 	})
 }
@@ -86,7 +98,7 @@ func (m *Backend) PutIfAbsent(ctx context.Context, key string, data []byte) (ok 
 			return err
 		}
 		if _, exists := m.objects[key]; !exists {
-			m.objects[key], ok = bytes.Clone(data), true
+			m.objects[key], ok = object{data: bytes.Clone(data), modTime: time.Now()}, true
 		}
 		return nil
 	})
@@ -95,8 +107,8 @@ func (m *Backend) PutIfAbsent(ctx context.Context, key string, data []byte) (ok 
 
 func (m *Backend) PutIfMatch(ctx context.Context, key string, data []byte, tag string) (ok bool, err error) {
 	err = m.write(ctx, "put-if-match", key, func() error {
-		if cur, exists := m.objects[key]; exists && etag(cur) == tag {
-			m.objects[key], ok = bytes.Clone(data), true
+		if cur, exists := m.objects[key]; exists && etag(cur.data) == tag {
+			m.objects[key], ok = object{data: bytes.Clone(data), modTime: time.Now()}, true
 		}
 		return nil
 	})
@@ -105,11 +117,11 @@ func (m *Backend) PutIfMatch(ctx context.Context, key string, data []byte, tag s
 
 func (m *Backend) get(ctx context.Context, op, key string) (data []byte, err error) {
 	err = m.read(ctx, op, key, func() error {
-		b, ok := m.objects[key]
+		o, ok := m.objects[key]
 		if !ok {
 			return objstore.ErrNotFound
 		}
-		data = bytes.Clone(b)
+		data = bytes.Clone(o.data)
 		return nil
 	})
 	return data, err
@@ -143,15 +155,15 @@ func (m *Backend) GetIfChanged(ctx context.Context, key, tag string) ([]byte, st
 // end is ErrRange.
 func (m *Backend) GetRange(ctx context.Context, key string, offset, length int64) (data []byte, err error) {
 	err = m.read(ctx, "get-range", key, func() error {
-		b, ok := m.objects[key]
+		o, ok := m.objects[key]
 		if !ok {
 			return objstore.ErrNotFound
 		}
-		size := int64(len(b))
+		size := int64(len(o.data))
 		if offset < 0 || length < 0 || offset > size || length > size-offset {
 			return objstore.ErrRange
 		}
-		data = bytes.Clone(b[offset : offset+length])
+		data = bytes.Clone(o.data[offset : offset+length])
 		return nil
 	})
 	return data, err
@@ -186,6 +198,30 @@ func (m *Backend) list(ctx context.Context, op, prefix, after string, limit int,
 // ListPage lists up to limit keys under prefix after after.
 func (m *Backend) ListPage(ctx context.Context, prefix, after string, limit int) ([]string, string, error) {
 	return m.list(ctx, "list-page", prefix, after, limit, func(key string) (string, bool) { return key, true })
+}
+
+// ListMetaPage is ListPage with each object's size and last-modified time.
+func (m *Backend) ListMetaPage(ctx context.Context, prefix, after string, limit int) (out []objstore.ObjectMeta, next string, err error) {
+	err = m.read(ctx, "list-meta-page", prefix, func() error {
+		if limit < 1 {
+			return fmt.Errorf("limit %d < 1", limit)
+		}
+		for key, o := range m.objects {
+			if strings.HasPrefix(key, prefix) && key > after {
+				out = append(out, objstore.ObjectMeta{Key: key, Size: int64(len(o.data)), ModTime: o.modTime})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	slices.SortFunc(out, func(a, b objstore.ObjectMeta) int { return cmp.Compare(a.Key, b.Key) })
+	if len(out) > limit {
+		out = out[:limit]
+		next = out[limit-1].Key
+	}
+	return out, next, nil
 }
 
 // ListPrefixesPage lists up to limit child prefixes under prefix after
@@ -235,7 +271,7 @@ func (m *Backend) EnsureBucket(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.objects == nil {
-		m.objects = make(map[string][]byte)
+		m.objects = make(map[string]object)
 	}
 	return nil
 }

@@ -69,7 +69,7 @@ func (c *closeTransport) CloseIdleConnections() {
 }
 
 func TestGCSMissingBucketPreservesCause(t *testing.T) {
-	for _, op := range []string{"Get", "GetWithETag", "GetIfChanged", "GetRange", "ListPage", "ListPrefixesPage", "Put", "PutIfAbsent", "EnsureBucket"} {
+	for _, op := range []string{"Get", "GetWithETag", "GetIfChanged", "GetRange", "ListPage", "ListMetaPage", "ListPrefixesPage", "Put", "PutIfAbsent", "EnsureBucket"} {
 		t.Run(op, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
@@ -94,6 +94,8 @@ func TestGCSMissingBucketPreservesCause(t *testing.T) {
 				_, err = b.GetRange(ctx, "k", 0, 1)
 			case "ListPage":
 				_, _, err = b.ListPage(ctx, "", "", 10)
+			case "ListMetaPage":
+				_, _, err = b.ListMetaPage(ctx, "", "", 10)
 			case "ListPrefixesPage":
 				_, _, err = b.ListPrefixesPage(ctx, "", "", 10)
 			case "Put":
@@ -107,7 +109,7 @@ func TestGCSMissingBucketPreservesCause(t *testing.T) {
 			if !errors.Is(err, objstore.ErrNotFound) || !errors.As(err, &provider) || provider.Code != http.StatusNotFound {
 				t.Fatalf("lost missing-bucket sentinel or provider cause: %v", err)
 			}
-			if (op == "EnsureBucket" || op == "ListPage" || op == "ListPrefixesPage") && !errors.Is(err, storage.ErrBucketNotExist) {
+			if (op == "EnsureBucket" || op == "ListPage" || op == "ListMetaPage" || op == "ListPrefixesPage") && !errors.Is(err, storage.ErrBucketNotExist) {
 				t.Fatalf("lost bucket provider sentinel: %v", err)
 			}
 		})

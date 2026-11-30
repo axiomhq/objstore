@@ -23,6 +23,11 @@ import (
 	"github.com/axiomhq/objstore"
 )
 
+var (
+	_ objstore.Backend         = (*Backend)(nil)
+	_ objstore.ListMetaBackend = (*Backend)(nil)
+)
+
 // Backend is the file:// backend: write-once objects as files, O_EXCL-style
 // links for PutIfAbsent, temp+rename for atomic Put, striped flocks plus a
 // content hash for PutIfMatch. Dev and hermetic-CI backend; Unix with
@@ -511,7 +516,7 @@ func (f *Backend) putIfMatch(ctx context.Context, key string, data []byte, etag 
 // one key past the page: a page costs the directories it touches, not the
 // bucket.
 func (f *Backend) ListPage(ctx context.Context, prefix, after string, limit int) ([]string, string, error) {
-	keys, err := f.list(ctx, prefix, limit, func(key string, isDir bool, out []string) ([]string, bool, error) {
+	keys, err := listFS(f, ctx, prefix, limit, func(key string, isDir bool, _ iofs.DirEntry, out []string) ([]string, bool, error) {
 		if isDir {
 			// A subtree's keys all start with key: some may follow after
 			// only if after is inside it or it sorts past after.
@@ -528,12 +533,40 @@ func (f *Backend) ListPage(ctx context.Context, prefix, after string, limit int)
 	return page(keys, limit)
 }
 
+// ListMetaPage is ListPage with each object's file size and modification time.
+func (f *Backend) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]objstore.ObjectMeta, string, error) {
+	items, err := listFS(f, ctx, prefix, limit, func(key string, isDir bool, d iofs.DirEntry, out []objstore.ObjectMeta) ([]objstore.ObjectMeta, bool, error) {
+		if isDir {
+			return out, strings.HasPrefix(after, key) || key > after, nil
+		}
+		if key > after {
+			info, err := d.Info()
+			if errors.Is(err, iofs.ErrNotExist) {
+				return out, false, nil // vanished mid-walk
+			}
+			if err != nil {
+				return out, false, err
+			}
+			out = append(out, objstore.ObjectMeta{Key: key, Size: info.Size(), ModTime: info.ModTime()})
+		}
+		return out, false, nil
+	})
+	if err != nil {
+		return nil, "", objstore.OpErr("list-meta-page", prefix, err)
+	}
+	if len(items) > limit {
+		items = items[:limit]
+		return items, items[limit-1].Key, nil
+	}
+	return items, "", nil
+}
+
 // ListPrefixesPage lists up to limit child prefixes under prefix after
 // after. A prefix counts only if an object lives under it, so a directory
 // left empty by a Delete is invisible here exactly as it is on S3, which
 // has no directories at all.
 func (f *Backend) ListPrefixesPage(ctx context.Context, prefix, after string, limit int) ([]string, string, error) {
-	keys, err := f.list(ctx, prefix, limit, func(key string, isDir bool, out []string) ([]string, bool, error) {
+	keys, err := listFS(f, ctx, prefix, limit, func(key string, isDir bool, _ iofs.DirEntry, out []string) ([]string, bool, error) {
 		if !isDir || !strings.HasPrefix(key, prefix) || len(key) == len(prefix) {
 			return out, isDir, nil // an object at the prefix level, or prefix's own directory
 		}
@@ -566,11 +599,11 @@ func page(keys []string, limit int) ([]string, string, error) {
 	return keys, "", nil
 }
 
-// list collects up to limit+1 names under prefix, in key order. take sees
+// listFS collects up to limit+1 items under prefix, in key order. take sees
 // each object key under prefix, and each directory (as "dir/") that is an
 // ancestor of prefix or lies under it, and returns out with any additions
 // and, for a directory, whether to descend into it.
-func (f *Backend) list(ctx context.Context, prefix string, limit int, take func(key string, isDir bool, out []string) ([]string, bool, error)) ([]string, error) {
+func listFS[T any](f *Backend, ctx context.Context, prefix string, limit int, take func(key string, isDir bool, d iofs.DirEntry, out []T) ([]T, bool, error)) ([]T, error) {
 	if limit < 1 {
 		return nil, fmt.Errorf("limit %d < 1", limit)
 	}
@@ -586,13 +619,13 @@ func (f *Backend) list(ctx context.Context, prefix string, limit int, take func(
 			}
 		}
 	}
-	var out []string
-	_, err := f.walk(ctx, start, func(key string, isDir bool) (descend, stop bool, err error) {
+	var out []T
+	_, err := f.walk(ctx, start, func(key string, isDir bool, d iofs.DirEntry) (descend, stop bool, err error) {
 		if !strings.HasPrefix(key, prefix) && !(isDir && strings.HasPrefix(prefix, key)) {
 			// Past prefix in key order means past every key under it.
 			return false, key > prefix, nil
 		}
-		out, descend, err = take(key, isDir, out)
+		out, descend, err = take(key, isDir, d, out)
 		return descend, len(out) > limit, err
 	})
 	if err == nil || start == "" || !(errors.Is(err, iofs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
@@ -616,7 +649,7 @@ func (f *Backend) bucketErr(err error) error {
 
 // hasObject reports whether any object lives under dir ("a/b/").
 func (f *Backend) hasObject(ctx context.Context, dir string) (bool, error) {
-	return f.walk(ctx, dir, func(_ string, isDir bool) (bool, bool, error) { return isDir, !isDir, nil })
+	return f.walk(ctx, dir, func(_ string, isDir bool, _ iofs.DirEntry) (bool, bool, error) { return isDir, !isDir, nil })
 }
 
 // walk visits the entries under dir (a key prefix ending in "/", or "" for
@@ -627,7 +660,7 @@ func (f *Backend) hasObject(ctx context.Context, dir string) (bool, error) {
 // whether to descend. walk returns true as soon as visit says stop.
 // Directories vanishing mid-walk are skipped; the reserved lock and temp
 // files are not objects.
-func (f *Backend) walk(ctx context.Context, dir string, visit func(key string, isDir bool) (descend, stop bool, err error)) (bool, error) {
+func (f *Backend) walk(ctx context.Context, dir string, visit func(key string, isDir bool, d iofs.DirEntry) (descend, stop bool, err error)) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -639,14 +672,15 @@ func (f *Backend) walk(ctx context.Context, dir string, visit func(key string, i
 	type entry struct {
 		key   string
 		isDir bool
+		d     iofs.DirEntry
 	}
 	list := make([]entry, 0, len(entries))
 	for _, e := range entries {
 		switch {
 		case e.IsDir():
-			list = append(list, entry{dir + e.Name() + "/", true})
+			list = append(list, entry{dir + e.Name() + "/", true, e})
 		case !reserved(e.Name()):
-			list = append(list, entry{dir + e.Name(), false})
+			list = append(list, entry{dir + e.Name(), false, e})
 		}
 	}
 	slices.SortFunc(list, func(a, b entry) int { return strings.Compare(a.key, b.key) })
@@ -654,7 +688,7 @@ func (f *Backend) walk(ctx context.Context, dir string, visit func(key string, i
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		descend, stop, err := visit(e.key, e.isDir)
+		descend, stop, err := visit(e.key, e.isDir, e.d)
 		if err != nil {
 			return false, err
 		}

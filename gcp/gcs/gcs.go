@@ -33,6 +33,11 @@ type Config struct {
 	Client *storage.Client
 }
 
+var (
+	_ objstore.Backend         = (*Backend)(nil)
+	_ objstore.ListMetaBackend = (*Backend)(nil)
+)
+
 // Backend is the Google Cloud Storage backend. Close releases clients created
 // by New, but not a caller-owned Config.Client.
 type Backend struct {
@@ -397,6 +402,45 @@ func (g *Backend) ListPage(ctx context.Context, prefix, after string, limit int)
 				return keys, keys[len(keys)-1], nil
 			}
 			return keys, "", nil
+		}
+	}
+}
+
+// ListMetaPage lists up to limit objects with size and modification time under
+// prefix after after.
+func (g *Backend) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]objstore.ObjectMeta, string, error) {
+	q := &storage.Query{Prefix: prefix, StartOffset: after}
+	if err := q.SetAttrSelection([]string{"Name", "Size", "Updated"}); err != nil {
+		return nil, "", opErr("list-meta-page", prefix, err)
+	}
+	it := g.bucket.Objects(ctx, q)
+	it.PageInfo().MaxSize = min(limit+2, objstore.MaxListPage)
+	items := make([]objstore.ObjectMeta, 0, limit)
+	for {
+		if err := done(ctx, "list-meta-page", prefix); err != nil {
+			return nil, "", err
+		}
+		attrs, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			return items, "", nil
+		}
+		if err != nil {
+			return nil, "", opErr("list-meta-page", prefix, err)
+		}
+		if attrs.Name <= after {
+			continue
+		}
+		items = append(items, objstore.ObjectMeta{
+			Key:     attrs.Name,
+			Size:    attrs.Size,
+			ModTime: attrs.Updated,
+		})
+		if len(items) == limit {
+			pi := it.PageInfo()
+			if pi.Remaining() > 0 || pi.Token != "" {
+				return items, items[len(items)-1].Key, nil
+			}
+			return items, "", nil
 		}
 	}
 }

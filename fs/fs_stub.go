@@ -24,7 +24,10 @@ type Backend struct {
 
 var errUnsupported = fmt.Errorf("fs: unsupported on %s: %w", runtime.GOOS, errors.ErrUnsupported)
 
-var _ objstore.Backend = (*Backend)(nil)
+var (
+	_ objstore.Backend         = (*Backend)(nil)
+	_ objstore.ListMetaBackend = (*Backend)(nil)
+)
 
 // New returns the file backend for bucket, a directory under root.
 func New(root, bucket string) *Backend {
@@ -78,6 +81,11 @@ func (f *Backend) PutIfMatch(_ context.Context, key string, _ []byte, _ string) 
 // ListPage fails: unsupported on this platform.
 func (f *Backend) ListPage(_ context.Context, prefix, _ string, _ int) ([]string, string, error) {
 	return nil, "", objstore.OpErr("list-page", prefix, errUnsupported)
+}
+
+// ListMetaPage fails: unsupported on this platform.
+func (f *Backend) ListMetaPage(_ context.Context, prefix, _ string, _ int) ([]objstore.ObjectMeta, string, error) {
+	return nil, "", objstore.OpErr("list-meta-page", prefix, errUnsupported)
 }
 
 // ListPrefixesPage fails: unsupported on this platform.

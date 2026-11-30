@@ -45,6 +45,14 @@ type ReaderBackend interface {
 	NewReader(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 }
 
+// ObjectMeta is one object's key, size in bytes and last-modified time
+// returned by a metadata listing (ListMetaPage, ListMeta).
+type ObjectMeta struct {
+	Key     string
+	Size    int64
+	ModTime time.Time
+}
+
 // ListBackend is the optional whole-listing capability, for a backend whose
 // server pages by its own cursor and does not promise lexical order, so
 // paging ListPage by the last key returned could skip or repeat keys. It
@@ -53,6 +61,16 @@ type ReaderBackend interface {
 type ListBackend interface {
 	List(ctx context.Context, prefix string) ([]string, error)
 	ListPrefixes(ctx context.Context, prefix string) ([]string, error)
+}
+
+// ListMetaBackend is the optional metadata-listing capability. Backends that
+// implement it return each object's key, byte size and modification time in
+// one listing, avoiding per-object Stat calls. A backend whose server pages
+// by continuation token rather than StartAfter may also implement
+// ListMeta(ctx, prefix) ([]ObjectMeta, error), as ListBackend does for List;
+// Store sorts its result, and wrappers must forward both.
+type ListMetaBackend interface {
+	ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, string, error)
 }
 
 // StatBackend is the optional object metadata capability.

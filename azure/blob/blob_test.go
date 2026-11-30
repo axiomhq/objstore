@@ -243,6 +243,24 @@ func TestRangeAndDeleteOutcomes(t *testing.T) {
 	}
 }
 
+func TestListMetaPage(t *testing.T) {
+	b := fakeBlob(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>`+
+			`<Blob><Name>p/a</Name><Properties><Content-Length>5</Content-Length><Last-Modified>Mon, 30 Nov 2026 01:02:03 GMT</Last-Modified></Properties></Blob>`+
+			`<Blob><Name>p/b</Name><Properties><Content-Length>12</Content-Length><Last-Modified>Mon, 30 Nov 2026 01:02:04 GMT</Last-Modified></Properties></Blob>`+
+			`</Blobs></EnumerationResults>`)
+	})
+	page, next, err := b.ListMetaPage(t.Context(), "p/", "", 1)
+	if err != nil || next != "p/a" || len(page) != 1 || page[0].Key != "p/a" || page[0].Size != 5 || !page[0].ModTime.Equal(time.Date(2026, 11, 30, 1, 2, 3, 0, time.UTC)) {
+		t.Fatalf("page 1: %+v next=%q err=%v", page, next, err)
+	}
+	page, next, err = b.ListMetaPage(t.Context(), "p/", "p/a", 10)
+	if err != nil || next != "" || len(page) != 1 || page[0].Key != "p/b" || page[0].Size != 12 || !page[0].ModTime.Equal(time.Date(2026, 11, 30, 1, 2, 4, 0, time.UTC)) {
+		t.Fatalf("page 2: %+v next=%q err=%v", page, next, err)
+	}
+}
+
 func TestAzuriteConformance(t *testing.T) {
 	endpoint := os.Getenv("OBJSTORE_TEST_AZURE")
 	if endpoint == "" {

@@ -2,6 +2,7 @@ package objstore
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"golang.org/x/time/rate"
@@ -93,6 +94,13 @@ func (p *paced) ListPage(ctx context.Context, prefix, after string, limit int) (
 	return p.Backend.ListPage(ctx, prefix, after, limit)
 }
 
+func (p *paced) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, string, error) {
+	if err := p.wait(ctx); err != nil {
+		return nil, "", err
+	}
+	return (&Store{b: p.Backend}).ListMetaPage(ctx, prefix, after, limit)
+}
+
 func (p *paced) ListPrefixesPage(ctx context.Context, prefix, after string, limit int) ([]string, string, error) {
 	if err := p.wait(ctx); err != nil {
 		return nil, "", err
@@ -100,7 +108,7 @@ func (p *paced) ListPrefixesPage(ctx context.Context, prefix, after string, limi
 	return p.Backend.ListPrefixesPage(ctx, prefix, after, limit)
 }
 
-// List and ListPrefixes wait once, though a listing can span pages.
+// List, ListMeta and ListPrefixes wait once, though a listing can span pages.
 // ponytail: pace each page if a provider's list rate limit is ever hit.
 func (p *paced) List(ctx context.Context, prefix string) ([]string, error) {
 	b, ok := p.Backend.(ListBackend)
@@ -111,6 +119,21 @@ func (p *paced) List(ctx context.Context, prefix string) ([]string, error) {
 		return nil, err
 	}
 	return b.List(ctx, prefix)
+}
+
+func (p *paced) ListMeta(ctx context.Context, prefix string) ([]ObjectMeta, error) {
+	if b, ok := p.Backend.(interface {
+		ListMeta(context.Context, string) ([]ObjectMeta, error)
+	}); ok {
+		if err := p.wait(ctx); err != nil {
+			return nil, err
+		}
+		return b.ListMeta(ctx, prefix)
+	}
+	if _, ok := p.Backend.(ListMetaBackend); !ok {
+		return nil, OpErr("list-meta", prefix, errors.ErrUnsupported)
+	}
+	return paginateMeta(ctx, prefix, p.ListMetaPage)
 }
 
 func (p *paced) ListPrefixes(ctx context.Context, prefix string) ([]string, error) {

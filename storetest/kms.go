@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/axiomhq/objstore"
@@ -178,4 +179,34 @@ func (k *KMS) GetIfChanged(ctx context.Context, key, etag string) ([]byte, strin
 		return nil, "", false, err
 	}
 	return k.Backend.GetIfChanged(ctx, key, etag)
+}
+
+func (k *KMS) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]objstore.ObjectMeta, string, error) {
+	if b, ok := k.Backend.(objstore.ListMetaBackend); ok {
+		return b.ListMetaPage(ctx, prefix, after, limit)
+	}
+	return nil, "", objstore.OpErr("list-meta-page", prefix, errors.ErrUnsupported)
+}
+
+func (k *KMS) ListMeta(ctx context.Context, prefix string) ([]objstore.ObjectMeta, error) {
+	if b, ok := k.Backend.(interface {
+		ListMeta(context.Context, string) ([]objstore.ObjectMeta, error)
+	}); ok {
+		return b.ListMeta(ctx, prefix)
+	}
+	if _, ok := k.Backend.(objstore.ListMetaBackend); !ok {
+		return nil, objstore.OpErr("list-meta", prefix, errors.ErrUnsupported)
+	}
+	var out []objstore.ObjectMeta
+	for after := ""; ; {
+		page, next, err := k.ListMetaPage(ctx, prefix, after, objstore.MaxListPage)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+		if next == "" {
+			return out, nil
+		}
+		after = next
+	}
 }

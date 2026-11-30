@@ -33,7 +33,10 @@ type Config struct{ Client *container.Client }
 
 type Backend struct{ client *container.Client }
 
-var _ objstore.Backend = (*Backend)(nil)
+var (
+	_ objstore.Backend         = (*Backend)(nil)
+	_ objstore.ListMetaBackend = (*Backend)(nil)
+)
 
 func New(cfg Config) (*Backend, error) {
 	if cfg.Client == nil {
@@ -320,6 +323,41 @@ func (b *Backend) ListPage(ctx context.Context, prefix, after string, limit int)
 		}
 	}
 	return keys, "", nil
+}
+
+// ListMetaPage is ListPage with each object's size and last-modified time.
+func (b *Backend) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]objstore.ObjectMeta, string, error) {
+	if limit < 1 || limit > objstore.MaxListPage {
+		return nil, "", opErr("list-meta-page", prefix, errors.New("invalid limit"))
+	}
+	p := b.client.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &prefix, MaxResults: to.Ptr(int32(objstore.MaxListPage))})
+	items := []objstore.ObjectMeta{}
+	for p.More() {
+		if err := ctx.Err(); err != nil {
+			return nil, "", opErr("list-meta-page", prefix, err)
+		}
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, "", opErr("list-meta-page", prefix, err)
+		}
+		for _, item := range page.Segment.BlobItems {
+			key := value(item.Name)
+			if key <= after {
+				continue
+			}
+			if len(items) == limit {
+				return items, items[len(items)-1].Key, nil
+			}
+			var size int64
+			var mod time.Time
+			if item.Properties != nil {
+				size = value(item.Properties.ContentLength)
+				mod = value(item.Properties.LastModified)
+			}
+			items = append(items, objstore.ObjectMeta{Key: key, Size: size, ModTime: mod})
+		}
+	}
+	return items, "", nil
 }
 
 func (b *Backend) ListPrefixesPage(ctx context.Context, prefix, after string, limit int) ([]string, string, error) {

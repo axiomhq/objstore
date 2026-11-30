@@ -57,6 +57,12 @@ func TestOptionalCapabilitiesAndPacing(t *testing.T) {
 	if _, err := base.Sign(t.Context(), "k", objstore.SignOptions{Method: "GET", Expires: time.Minute}); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatal(err)
 	}
+	if _, _, err := base.ListMetaPage(t.Context(), "k/", "", 10); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatal(err)
+	}
+	if _, err := base.ListMeta(t.Context(), "k/"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatal(err)
+	}
 	b := &streamingBackend{}
 	s := objstore.Open(b, objstore.Config{RequestsPerSecond: 0.001})
 	if _, err := s.Stat(t.Context(), "k"); err != nil {

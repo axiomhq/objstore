@@ -31,6 +31,12 @@ import (
 	"github.com/axiomhq/objstore"
 )
 
+var (
+	_ objstore.Backend         = (*Backend)(nil)
+	_ objstore.ListBackend     = (*Backend)(nil)
+	_ objstore.ListMetaBackend = (*Backend)(nil)
+)
+
 // Backend is the S3 backend: AWS S3, MinIO, Ceph RGW (Hetzner), R2.
 type Backend struct {
 	client     *awss3.Client
@@ -400,6 +406,31 @@ func (s *Backend) ListPage(ctx context.Context, prefix, after string, limit int)
 	return keys, "", nil
 }
 
+// ListMetaPage is ListPage with each object's size and last-modified time from
+// ListObjectsV2.
+func (s *Backend) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]objstore.ObjectMeta, string, error) {
+	in := &awss3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix, MaxKeys: aws.Int32(int32(limit))}
+	if after != "" {
+		in.StartAfter = &after
+	}
+	page, err := s.client.ListObjectsV2(ctx, in)
+	if err != nil {
+		return nil, "", opErr("list-meta-page", prefix, err)
+	}
+	items := make([]objstore.ObjectMeta, 0, len(page.Contents))
+	for _, obj := range page.Contents {
+		items = append(items, objstore.ObjectMeta{
+			Key:     aws.ToString(obj.Key),
+			Size:    aws.ToInt64(obj.Size),
+			ModTime: aws.ToTime(obj.LastModified),
+		})
+	}
+	if page.IsTruncated != nil && *page.IsTruncated && len(items) > 0 {
+		return items, items[len(items)-1].Key, nil
+	}
+	return items, "", nil
+}
+
 // List pages ListObjectsV2 by the server's continuation token, not by
 // StartAfter: the token does not depend on how a server treats StartAfter,
 // which R2 mishandles when it is not an existing key.
@@ -416,6 +447,27 @@ func (s *Backend) List(ctx context.Context, prefix string) ([]string, error) {
 		}
 	}
 	return keys, nil
+}
+
+// ListMeta is List with each object's size and last-modified time from
+// ListObjectsV2, paged by the server's continuation token.
+func (s *Backend) ListMeta(ctx context.Context, prefix string) ([]objstore.ObjectMeta, error) {
+	var items []objstore.ObjectMeta
+	pages := awss3.NewListObjectsV2Paginator(s.client, &awss3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return nil, opErr("list-meta", prefix, err)
+		}
+		for _, obj := range page.Contents {
+			items = append(items, objstore.ObjectMeta{
+				Key:     aws.ToString(obj.Key),
+				Size:    aws.ToInt64(obj.Size),
+				ModTime: aws.ToTime(obj.LastModified),
+			})
+		}
+	}
+	return items, nil
 }
 
 // ListPrefixes is List of the common prefixes one level under prefix.

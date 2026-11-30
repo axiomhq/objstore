@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall/js"
+	"time"
 
 	"github.com/axiomhq/objstore"
 )
@@ -25,7 +26,10 @@ import (
 // Backend uses the caller's R2Bucket binding, without credentials or HTTP.
 type Backend struct{ bucket js.Value }
 
-var _ objstore.Backend = (*Backend)(nil)
+var (
+	_ objstore.Backend         = (*Backend)(nil)
+	_ objstore.ListMetaBackend = (*Backend)(nil)
+)
 
 // New wraps a Worker environment's R2Bucket binding. The caller owns its lifetime.
 func New(bucket js.Value) *Backend { return &Backend{bucket: bucket} }
@@ -157,6 +161,45 @@ func (b *Backend) get(ctx context.Context, op, key string, opts map[string]any) 
 
 func (b *Backend) ListPage(ctx context.Context, prefix, after string, limit int) ([]string, string, error) {
 	return b.list(ctx, "list-page", prefix, after, limit, false)
+}
+
+func (b *Backend) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]objstore.ObjectMeta, string, error) {
+	const op = "list-meta-page"
+	if limit < 1 || limit > objstore.MaxListPage {
+		return nil, "", objstore.OpErr(op, prefix, fmt.Errorf("limit must be between 1 and %d", objstore.MaxListPage))
+	}
+	opts := map[string]any{"prefix": prefix, "startAfter": after, "limit": limit}
+	for {
+		page, err := call(ctx, b.bucket, "list", opts)
+		if err != nil {
+			return nil, "", objstore.OpErr(op, prefix, err)
+		}
+		items := page.Get("objects")
+		out := make([]objstore.ObjectMeta, 0, items.Length())
+		for i := 0; i < items.Length(); i++ {
+			item := items.Index(i)
+			key := item.Get("key").String()
+			if key <= after {
+				continue
+			}
+			var mod time.Time
+			if uploaded := item.Get("uploaded"); !uploaded.IsNull() && !uploaded.IsUndefined() {
+				mod = time.UnixMilli(int64(uploaded.Call("getTime").Float())).UTC()
+			}
+			out = append(out, objstore.ObjectMeta{
+				Key:     key,
+				Size:    int64(item.Get("size").Float()),
+				ModTime: mod,
+			})
+		}
+		if !page.Get("truncated").Bool() {
+			return out, "", nil
+		}
+		if len(out) > 0 {
+			return out, out[len(out)-1].Key, nil
+		}
+		opts["cursor"] = page.Get("cursor").String()
+	}
 }
 
 func (b *Backend) ListPrefixesPage(ctx context.Context, prefix, after string, limit int) ([]string, string, error) {

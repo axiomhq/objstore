@@ -611,6 +611,56 @@ func (f *Fault) ListPage(ctx context.Context, prefix, after string, limit int) (
 	return f.b.ListPage(ctx, prefix, after, limit)
 }
 
+// ListMetaPage is the backend's, counted and planned as OpList (Plan.Key
+// matches the prefix).
+func (f *Fault) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]objstore.ObjectMeta, string, error) {
+	f.inflight.Add(1)
+	defer f.inflight.Add(-1)
+	if m, hit := f.hit(ctx, OpList, prefix); hit {
+		return nil, "", f.pre(ctx, m)
+	}
+	if err := f.shapeCall(ctx, 0); err != nil {
+		return nil, "", err
+	}
+	if b, ok := f.b.(objstore.ListMetaBackend); ok {
+		return b.ListMetaPage(ctx, prefix, after, limit)
+	}
+	return nil, "", objstore.OpErr("list-meta-page", prefix, errors.ErrUnsupported)
+}
+
+// ListMeta is the backend's, counted and planned as OpList (Plan.Key
+// matches the prefix).
+func (f *Fault) ListMeta(ctx context.Context, prefix string) ([]objstore.ObjectMeta, error) {
+	if b, ok := f.b.(interface {
+		ListMeta(context.Context, string) ([]objstore.ObjectMeta, error)
+	}); ok {
+		f.inflight.Add(1)
+		defer f.inflight.Add(-1)
+		if m, hit := f.hit(ctx, OpList, prefix); hit {
+			return nil, f.pre(ctx, m)
+		}
+		if err := f.shapeCall(ctx, 0); err != nil {
+			return nil, err
+		}
+		return b.ListMeta(ctx, prefix)
+	}
+	if _, ok := f.b.(objstore.ListMetaBackend); !ok {
+		return nil, objstore.OpErr("list-meta", prefix, errors.ErrUnsupported)
+	}
+	var out []objstore.ObjectMeta
+	for after := ""; ; {
+		page, next, err := f.ListMetaPage(ctx, prefix, after, objstore.MaxListPage)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+		if next == "" {
+			return out, nil
+		}
+		after = next
+	}
+}
+
 // Delete is the backend's, counted and planned as OpDelete.
 func (f *Fault) Delete(ctx context.Context, key string) error {
 	f.inflight.Add(1)

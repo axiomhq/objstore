@@ -258,6 +258,18 @@ func (s *Store) ListPage(ctx context.Context, prefix, after string, limit int) (
 	return s.b.ListPage(ctx, prefix, after, limit)
 }
 
+// ListMetaPage is ListPage with each object's size and modification time.
+// Backends that do not implement ListMetaBackend return errors.ErrUnsupported.
+func (s *Store) ListMetaPage(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, string, error) {
+	if limit < 1 || limit > MaxListPage {
+		return nil, "", OpErr("list-meta-page", prefix, errListLimit)
+	}
+	if b, ok := s.b.(ListMetaBackend); ok {
+		return b.ListMetaPage(ctx, prefix, after, limit)
+	}
+	return nil, "", OpErr("list-meta-page", prefix, errors.ErrUnsupported)
+}
+
 // List returns all keys under prefix, lexically sorted. List loads the whole
 // listing; use it only on prefixes the caller bounds.
 func (s *Store) List(ctx context.Context, prefix string) ([]string, error) {
@@ -265,6 +277,22 @@ func (s *Store) List(ctx context.Context, prefix string) ([]string, error) {
 		return sorted(b.List(ctx, prefix))
 	}
 	return paginate(ctx, prefix, s.ListPage)
+}
+
+// ListMeta returns all objects under prefix with their size and modification
+// time, lexically sorted by key. ListMeta loads the whole listing; use it only
+// on prefixes the caller bounds. Backends that do not implement
+// ListMetaBackend return errors.ErrUnsupported.
+func (s *Store) ListMeta(ctx context.Context, prefix string) ([]ObjectMeta, error) {
+	if b, ok := s.b.(interface {
+		ListMeta(context.Context, string) ([]ObjectMeta, error)
+	}); ok {
+		return sortedMeta(b.ListMeta(ctx, prefix))
+	}
+	if _, ok := s.b.(ListMetaBackend); !ok {
+		return nil, OpErr("list-meta", prefix, errors.ErrUnsupported)
+	}
+	return paginateMeta(ctx, prefix, s.ListMetaPage)
 }
 
 // ListPrefixes returns the immediate child prefixes under prefix — S3's
@@ -284,6 +312,11 @@ func sorted(keys []string, err error) ([]string, error) {
 	return keys, err
 }
 
+func sortedMeta(items []ObjectMeta, err error) ([]ObjectMeta, error) {
+	slices.SortFunc(items, func(a, b ObjectMeta) int { return cmp.Compare(a.Key, b.Key) })
+	return items, err
+}
+
 func paginate(ctx context.Context, prefix string, listPage func(context.Context, string, string, int) ([]string, string, error)) ([]string, error) {
 	var keys []string
 	for after := ""; ; {
@@ -294,6 +327,21 @@ func paginate(ctx context.Context, prefix string, listPage func(context.Context,
 		keys = append(keys, page...)
 		if next == "" {
 			return keys, nil
+		}
+		after = next
+	}
+}
+
+func paginateMeta(ctx context.Context, prefix string, listPage func(context.Context, string, string, int) ([]ObjectMeta, string, error)) ([]ObjectMeta, error) {
+	var items []ObjectMeta
+	for after := ""; ; {
+		page, next, err := listPage(ctx, prefix, after, MaxListPage)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, page...)
+		if next == "" {
+			return items, nil
 		}
 		after = next
 	}

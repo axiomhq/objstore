@@ -441,8 +441,8 @@ func TestS3ListPrefixesPageSkipsPrefixlessPages(t *testing.T) {
 // or repeats keys. The Store returns them sorted.
 func TestS3ListFollowsContinuationTokens(t *testing.T) {
 	pages := map[string]string{
-		"":   `<IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken><Contents><Key>ns/b</Key></Contents><Contents><Key>ns/c</Key></Contents><CommonPrefixes><Prefix>ns/z/</Prefix></CommonPrefixes>`,
-		"t1": `<IsTruncated>false</IsTruncated><Contents><Key>ns/a</Key></Contents><CommonPrefixes><Prefix>ns/y/</Prefix></CommonPrefixes>`,
+		"":   `<IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken><Contents><Key>ns/b</Key><Size>2</Size><LastModified>2026-11-30T01:02:03Z</LastModified></Contents><Contents><Key>ns/c</Key><Size>3</Size><LastModified>2026-11-30T01:02:04Z</LastModified></Contents><CommonPrefixes><Prefix>ns/z/</Prefix></CommonPrefixes>`,
+		"t1": `<IsTruncated>false</IsTruncated><Contents><Key>ns/a</Key><Size>1</Size><LastModified>2026-11-30T01:02:02Z</LastModified></Contents><CommonPrefixes><Prefix>ns/y/</Prefix></CommonPrefixes>`,
 	}
 	b := fakeS3(t, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -458,6 +458,15 @@ func TestS3ListFollowsContinuationTokens(t *testing.T) {
 	keys, err := s.List(t.Context(), "ns/")
 	if err != nil || !slices.Equal(keys, []string{"ns/a", "ns/b", "ns/c"}) {
 		t.Fatalf("List = %v, %v", keys, err)
+	}
+	metas, err := s.ListMeta(t.Context(), "ns/")
+	wantMetas := []objstore.ObjectMeta{
+		{Key: "ns/a", Size: 1, ModTime: time.Date(2026, 11, 30, 1, 2, 2, 0, time.UTC)},
+		{Key: "ns/b", Size: 2, ModTime: time.Date(2026, 11, 30, 1, 2, 3, 0, time.UTC)},
+		{Key: "ns/c", Size: 3, ModTime: time.Date(2026, 11, 30, 1, 2, 4, 0, time.UTC)},
+	}
+	if err != nil || !slices.Equal(metas, wantMetas) {
+		t.Fatalf("ListMeta = %+v, %v", metas, err)
 	}
 	prefixes, err := s.ListPrefixes(t.Context(), "ns/")
 	if err != nil || !slices.Equal(prefixes, []string{"ns/y/", "ns/z/"}) {
@@ -887,7 +896,7 @@ func TestS3MissingBucketPreservesCause(t *testing.T) {
 	b := fakeS3(t, func(w http.ResponseWriter, _ *http.Request) {
 		s3Error(w, http.StatusNotFound, "NoSuchBucket")
 	})
-	for _, op := range []string{"Get", "GetWithETag", "GetIfChanged", "GetRange", "ListPage", "ListPrefixesPage", "Put", "PutIfAbsent", "PutIfMatch", "Delete", "DeleteMany"} {
+	for _, op := range []string{"Get", "GetWithETag", "GetIfChanged", "GetRange", "ListPage", "ListMetaPage", "ListPrefixesPage", "Put", "PutIfAbsent", "PutIfMatch", "Delete", "DeleteMany"} {
 		t.Run(op, func(t *testing.T) {
 			var err error
 			switch op {
@@ -901,6 +910,8 @@ func TestS3MissingBucketPreservesCause(t *testing.T) {
 				_, err = b.GetRange(ctx, "k", 0, 1)
 			case "ListPage":
 				_, _, err = b.ListPage(ctx, "", "", 10)
+			case "ListMetaPage":
+				_, _, err = b.ListMetaPage(ctx, "", "", 10)
 			case "ListPrefixesPage":
 				_, _, err = b.ListPrefixesPage(ctx, "", "", 10)
 			case "Put":
