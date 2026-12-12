@@ -152,6 +152,10 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		}
 	}
 	client := awss3.NewFromConfig(awsCfg, func(o *awss3.Options) {
+		// Keep the SDK's attempt budget and backoff. Leave custom policies alone.
+		if r, ok := o.Retryer.(aws.RetryerV2); ok && awsCfg.Retryer == nil {
+			o.Retryer = retry429{r}
+		}
 		if endpoint != "" {
 			o.BaseEndpoint = aws.String(endpoint)
 			o.UsePathStyle = true
@@ -162,6 +166,15 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
 	return &Backend{client: client, bucket: bucket, endpoint: endpoint, sse: sse, kmsKeyID: kmsKeyID, quoteETags: cfg.QuoteETags}, nil
+}
+
+// R2 can throttle a hot object with HTTP 429 and ServiceUnavailable,
+// a combination the SDK does not recognize as a throttle.
+type retry429 struct{ aws.RetryerV2 }
+
+func (r retry429) IsErrorRetryable(err error) bool {
+	re, ok := errors.AsType[*awshttp.ResponseError](err)
+	return ok && re.HTTPStatusCode() == http.StatusTooManyRequests || r.RetryerV2.IsErrorRetryable(err)
 }
 
 // staticEndpoint resolves a custom endpoint once per bucket. The SDK's rules

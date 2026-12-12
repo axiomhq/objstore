@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -288,27 +289,35 @@ func TestS3StoreTimeIsDateHeader(t *testing.T) {
 // TestS3ConditionalPutNotResent: a 500 can follow a commit, so a resend
 // would meet our own write as a 412 and report a won race as lost.
 func TestS3ConditionalPutNotResent(t *testing.T) {
-	for _, op := range []string{"PutIfAbsent", "PutIfMatch"} {
-		t.Run(op, func(t *testing.T) {
-			var puts atomic.Int32
-			s := fakeS3(t, func(w http.ResponseWriter, r *http.Request) {
-				if puts.Add(1) == 1 {
-					s3Error(w, http.StatusInternalServerError, "InternalError") // committed, answer lost
-					return
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{500, "InternalError"},
+		{429, "ServiceUnavailable"},
+	} {
+		for _, op := range []string{"PutIfAbsent", "PutIfMatch"} {
+			t.Run(op+"/"+tc.code, func(t *testing.T) {
+				var puts atomic.Int32
+				s := fakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+					if puts.Add(1) == 1 {
+						s3Error(w, tc.status, tc.code)
+						return
+					}
+					s3Error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+				})
+				var ok bool
+				var err error
+				if op == "PutIfAbsent" {
+					ok, err = s.PutIfAbsent(t.Context(), "k", []byte("x"))
+				} else {
+					ok, err = s.PutIfMatch(t.Context(), "k", []byte("x"), "etag")
 				}
-				s3Error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+				if ok || err == nil || puts.Load() != 1 {
+					t.Fatalf("%s: ok=%v err=%v puts=%d, want an error after one PUT", op, ok, err, puts.Load())
+				}
 			})
-			var ok bool
-			var err error
-			if op == "PutIfAbsent" {
-				ok, err = s.PutIfAbsent(t.Context(), "k", []byte("x"))
-			} else {
-				ok, err = s.PutIfMatch(t.Context(), "k", []byte("x"), "etag")
-			}
-			if ok || err == nil || puts.Load() != 1 {
-				t.Fatalf("%s: ok=%v err=%v puts=%d, want an error after one PUT", op, ok, err, puts.Load())
-			}
-		})
+		}
 	}
 }
 
@@ -595,6 +604,102 @@ func TestS3GetRangeContentRangeGuard(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestS3GetRangeRetriesByStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status             int
+		code               string
+		failures, attempts int32
+	}{
+		{429, "ServiceUnavailable", 1, 2},
+		{429, "TooManyRequests", 3, 3},
+		{503, "ServiceUnavailable", 1, 2},
+		{403, "ServiceUnavailable", 1, 1},
+	} {
+		t.Run(fmt.Sprintf("%d/%s", tc.status, tc.code), func(t *testing.T) {
+			t.Parallel()
+			var attempts atomic.Int32
+			s := fakeS3(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/b/東京" || r.Header.Get("Range") != "bytes=2-5" {
+					t.Errorf("unexpected GET %q range %q", r.URL.Path, r.Header.Get("Range"))
+				}
+				if attempts.Add(1) <= tc.failures {
+					s3Error(w, tc.status, tc.code)
+					return
+				}
+				w.Header().Set("Content-Range", "bytes 2-5/10")
+				w.WriteHeader(http.StatusPartialContent)
+				fmt.Fprint(w, "2345")
+			})
+			data, err := s.GetRange(t.Context(), "東京", 2, 4)
+			if attempts.Load() != tc.attempts {
+				t.Fatalf("%d attempts, want %d: %v", attempts.Load(), tc.attempts, err)
+			}
+			if tc.attempts > tc.failures {
+				if err != nil || string(data) != "2345" {
+					t.Fatalf("got %q, %v; want 2345", data, err)
+				}
+			} else if re, ok := errors.AsType[*awshttp.ResponseError](err); !ok || re.HTTPStatusCode() != tc.status {
+				t.Fatalf("got %v, want HTTP %d", err, tc.status)
+			}
+		})
+	}
+}
+
+func TestS3CallerRetryPolicy(t *testing.T) {
+	deny := func(o *retry.StandardOptions) { o.Retryables = nil }
+	for name, policy := range map[string]aws.Retryer{
+		"standard": retry.NewStandard(deny),
+		"adaptive": retry.NewAdaptiveMode(func(o *retry.AdaptiveModeOptions) {
+			o.StandardOptions = append(o.StandardOptions, deny)
+		}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var attempts int
+			s := throttledS3(t, &attempts, func() aws.Retryer { return policy })
+			if _, err := s.Get(t.Context(), "k"); err == nil || attempts != 1 {
+				t.Fatalf("%d attempts, %v; want an error after one GET", attempts, err)
+			}
+		})
+	}
+}
+
+func throttledS3(t *testing.T, attempts *int, policy func() aws.Retryer) *Backend {
+	t.Helper()
+	s, err := New(t.Context(), Config{Bucket: "bucket", AWS: &aws.Config{
+		Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, Retryer: policy,
+		HTTPClient: doFunc(func(*http.Request) (*http.Response, error) {
+			*attempts++
+			w := httptest.NewRecorder()
+			s3Error(w, 429, "ServiceUnavailable")
+			return w.Result(), nil
+		}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestS3Cancel429Backoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts int
+		s := throttledS3(t, &attempts, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.Get(ctx, "k")
+			done <- err
+		}()
+		synctest.Wait() // The first response arrived. The SDK is waiting to retry.
+		start := time.Now()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || attempts != 1 || time.Since(start) >= 100*time.Millisecond {
+			t.Fatalf("%d attempts in %v, got %v; want cancellation during backoff", attempts, time.Since(start), err)
+		}
+	})
 }
 
 // A body cut off after its headers, as R2 sent once in about a million
