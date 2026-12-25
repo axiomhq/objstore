@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"slices"
 	"strings"
@@ -804,6 +805,18 @@ type Batch struct {
 }
 
 func (b Batch) Cursor() Cursor { return b.cursor }
+
+// At is when the batch's writer began its commit, by that writer's clock, to
+// the millisecond. It is not before the Enqueue of its records by the same
+// clock. It can rise from one batch to the one before it in the log: two
+// writers' clocks differ, and a clock can step.
+func (b Batch) At() time.Time {
+	if b.descriptor == nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(b.descriptor.At)
+}
+
 func (b Batch) Metadata() [][]byte {
 	if b.descriptor == nil {
 		return nil
@@ -915,6 +928,35 @@ func (l *Log) Replay(ctx context.Context, from Cursor, through Snapshot, maxSumm
 		}
 	}
 	return ctx.Err()
+}
+
+// Back yields the batches from through's to the first, newest first, for a
+// caller that knows how far back it reads by time (Batch.At), not by cursor.
+// Each step reads one descriptor, unless Head.Snapshot read it ahead, and checks
+// it as Replay does. Back keeps none of them. An error ends it, with the batches
+// before it valid. through must originate from this Log's Snapshot or Acquire.
+func (l *Log) Back(ctx context.Context, through Snapshot) iter.Seq2[Batch, error] {
+	return func(yield func(Batch, error) bool) {
+		if through.log != l {
+			yield(Batch{}, fmt.Errorf("%w: invalid replay bounds", ErrCorrupt))
+			return
+		}
+		for c := through.cursor; c != l.genesis; {
+			err := ctx.Err()
+			var d *logDescriptor
+			if err == nil {
+				d, _, err = l.readDescriptorFrom(ctx, c, math.MaxInt64, through.read[c])
+			}
+			if err != nil {
+				yield(Batch{}, err)
+				return
+			}
+			if !yield(Batch{log: l, cursor: c, descriptor: d, pages: through.pages[c]}, nil) {
+				return
+			}
+			c = d.Previous
+		}
+	}
 }
 
 func (l *Log) readDescriptor(ctx context.Context, c Cursor, budget int64) (*logDescriptor, int64, error) {
