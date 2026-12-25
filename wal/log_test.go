@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1062,4 +1063,192 @@ func TestLogHeadFormat(t *testing.T) {
 			t.Fatalf("format 3: %v", err)
 		}
 	}
+}
+
+// descriptorReads counts the reads of group descriptors, and can damage them.
+type descriptorReads struct {
+	objstore.Backend
+	n     atomic.Int64
+	fault func(p []byte, err error) ([]byte, error)
+}
+
+func (b *descriptorReads) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	p, err := b.Backend.GetRange(ctx, key, off, n)
+	if strings.Contains(key, "/groups/") {
+		b.n.Add(1)
+		if b.fault != nil {
+			return b.fault(p, err)
+		}
+	}
+	return p, err
+}
+
+func TestLogBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		backend := &descriptorReads{Backend: mem.New()}
+		store := objstore.Open(backend, objstore.Config{})
+		l := openOwned(t, store, "log/")
+		for b, err := range l.Back(ctx, snapshotOwned(t, l)) {
+			t.Fatalf("the empty log yields %v, %v", b.Cursor().Sequence(), err)
+		}
+
+		// Two owners, three groups each. One group has a descriptor far larger
+		// than the others.
+		large := strings.Repeat("x", 200<<10)
+		var enqueued []time.Time
+		for owner := range 2 {
+			s := acquireOwned(t, l, wal.SessionOptions{CollectionWindow: time.Second})
+			before := 0
+			for _, err := range l.Back(ctx, s.Base()) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				before++
+			}
+			if before != 3*owner {
+				t.Fatalf("owner %d reads %d groups before its own", owner, before)
+			}
+			for i := range 3 {
+				name := fmt.Sprintf("%d-%d", owner, i)
+				if owner == 1 && i == 1 {
+					name += large
+				}
+				enqueued = append(enqueued, time.Now())
+				if err := enqueueOwned(t, s, name, "m"+name).Wait(ctx); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(3700 * time.Millisecond)
+			}
+			if err := s.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		through := snapshotOwned(t, l)
+		var want []wal.Batch
+		if err := l.Replay(ctx, l.Genesis(), through, 64<<20, func(b wal.Batch) error { want = append(want, b); return nil }); err != nil {
+			t.Fatal(err)
+		}
+
+		// Read long after the commits, so At is not the reader's clock.
+		time.Sleep(time.Hour)
+		var got []wal.Batch
+		for b, err := range l.Back(ctx, through) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, b)
+		}
+		if len(got) != 6 || len(want) != 6 {
+			t.Fatalf("%d groups back, %d forward, want 6", len(got), len(want))
+		}
+		for i, b := range got {
+			w := want[len(want)-1-i]
+			if b.Cursor() != w.Cursor() || !reflect.DeepEqual(b.Metadata(), w.Metadata()) {
+				t.Errorf("group %d back is %d, want %d", i, b.Cursor().Sequence(), w.Cursor().Sequence())
+			}
+			records, err := b.Read(ctx)
+			if err != nil || len(records) != 1 || "m"+string(records[0]) != string(w.Metadata()[0]) {
+				t.Errorf("group %d back reads %q, %v", i, records, err)
+			}
+			if since := b.At().Sub(enqueued[len(enqueued)-1-i].Truncate(time.Millisecond)); since < 0 || since > time.Second {
+				t.Errorf("group %d back is of %v after its enqueue", i, since)
+			}
+		}
+
+		// It reads no descriptor before the caller asks for its group.
+		backend.n.Store(0)
+		seen := 0
+		for _, err := range l.Back(ctx, through) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seen++; seen == 2 {
+				break
+			}
+		}
+		if n := backend.n.Load(); n != 2 {
+			t.Errorf("2 groups took %d descriptor reads", n)
+		}
+
+		// An error ends it, in place of the group that it did not read.
+		down := errors.New("store down")
+		after := func(good int, fault func([]byte, error) ([]byte, error)) (int, error) {
+			backend.n.Store(0)
+			backend.fault = func(p []byte, err error) ([]byte, error) {
+				if backend.n.Load() > int64(good) {
+					return fault(p, err)
+				}
+				return p, err
+			}
+			defer func() { backend.fault = nil }()
+			groups, calls := 0, 0
+			var last error
+			for b, err := range l.Back(ctx, through) {
+				if calls++; err != nil {
+					last = err
+					if b.Metadata() != nil {
+						t.Error("an error came with a group")
+					}
+					continue
+				}
+				groups++
+			}
+			if calls != groups+1 {
+				t.Errorf("%d yields for %d groups and an error", calls, groups)
+			}
+			return groups, last
+		}
+		if n, err := after(2, func([]byte, error) ([]byte, error) { return nil, down }); n != 2 || !errors.Is(err, down) || errors.Is(err, wal.ErrCorrupt) {
+			t.Errorf("store error: %d groups, %v", n, err)
+		}
+		if n, err := after(2, func([]byte, error) ([]byte, error) { return nil, objstore.ErrNotFound }); n != 2 || !errors.Is(err, wal.ErrCorrupt) {
+			t.Errorf("missing descriptor: %d groups, %v", n, err)
+		}
+		if n, err := after(0, func(p []byte, err error) ([]byte, error) {
+			// Still a valid descriptor, of another time: only its hash tells.
+			at := regexp.MustCompile(`"at":\d`).FindIndex(p)[1]
+			p = bytes.Clone(p)
+			p[at] = '0' + (p[at]-'0'+1)%10
+			return p, err
+		}); n != 0 || !errors.Is(err, wal.ErrCorrupt) {
+			t.Errorf("damaged descriptor: %d groups, %v", n, err)
+		}
+
+		// A context that ends stops it, also before descriptors read ahead.
+		head, err := l.ReadHead(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ahead, err := head.Snapshot(ctx, l.Genesis(), 64<<20, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		backend.n.Store(0)
+		groups := 0
+		var last error
+		for _, err := range l.Back(canceled, ahead) {
+			if last = err; err == nil {
+				groups++
+				cancel()
+			}
+		}
+		if groups != 1 || !errors.Is(last, context.Canceled) || backend.n.Load() != 0 {
+			t.Errorf("canceled: %d groups, %d reads, %v", groups, backend.n.Load(), last)
+		}
+
+		// Another log's snapshot is refused with no read.
+		backend.n.Store(0)
+		other := openOwned(t, store, "other/")
+		for _, err := range other.Back(ctx, through) {
+			if last = err; err == nil {
+				t.Fatal("a snapshot of another log yields a group")
+			}
+		}
+		if !errors.Is(last, wal.ErrCorrupt) || backend.n.Load() != 0 {
+			t.Errorf("another log's snapshot: %v, %d reads", last, backend.n.Load())
+		}
+	})
 }
